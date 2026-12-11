@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -199,6 +201,56 @@ func TestListRefreshesChangedFiles(t *testing.T) {
 	}
 	if items := list(); len(items) != 0 {
 		t.Fatalf("removed: %+v", items)
+	}
+}
+
+func TestListCaching(t *testing.T) {
+	_, images, h := setup(t)
+	if err := os.WriteFile(filepath.Join(images, "listed.png"), pngImage(t), 0600); err != nil {
+		t.Fatal(err)
+	}
+	plain := get(t, h, "/api/posts")
+	etag := plain.Header().Get("ETag")
+	if plain.Code != http.StatusOK || etag == "" || plain.Header().Get("Cache-Control") != "no-cache" || plain.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("listing headers: %d %v", plain.Code, plain.Header())
+	}
+	var listing struct {
+		Items []item `json:"items"`
+	}
+	if err := json.Unmarshal(plain.Body.Bytes(), &listing); err != nil || len(listing.Items) != 1 {
+		t.Fatalf("listing: %d %v", len(listing.Items), err)
+	}
+	fetch := func(withRequest func(*http.Request)) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/api/posts", nil)
+		withRequest(r)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	conditional := fetch(func(r *http.Request) { r.Header.Set("If-None-Match", etag) })
+	if conditional.Code != http.StatusNotModified || conditional.Body.Len() != 0 {
+		t.Fatalf("conditional listing: %d %d", conditional.Code, conditional.Body.Len())
+	}
+	compressed := fetch(func(r *http.Request) { r.Header.Set("Accept-Encoding", "gzip") })
+	if compressed.Code != http.StatusOK || compressed.Header().Get("Content-Encoding") != "gzip" || compressed.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("compressed listing: %d %v", compressed.Code, compressed.Header())
+	}
+	reader, err := gzip.NewReader(compressed.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(decoded, plain.Body.Bytes()) {
+		t.Fatalf("compressed listing differs: %v", err)
+	}
+	refused := fetch(func(r *http.Request) { r.Header.Set("Accept-Encoding", "gzip;q=0") })
+	if refused.Code != http.StatusOK || refused.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("gzip refused but encoded: %d %v", refused.Code, refused.Header())
+	}
+	post(t, h, "second.png", pngImage(t), false)
+	if updated := get(t, h, "/api/posts"); updated.Header().Get("ETag") == etag {
+		t.Fatal("stale listing ETag")
 	}
 }
 
@@ -624,7 +676,7 @@ func TestThumbnailsPreserveOriginals(t *testing.T) {
 		}
 		for range 2 {
 			response := get(t, h, "/thumbs/"+name)
-			if response.Code != 200 || response.Header().Get("Content-Type") != "image/webp" || response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Content-Security-Policy") != "sandbox" {
+			if response.Code != 200 || response.Header().Get("Content-Type") != "image/webp" || response.Header().Get("Cache-Control") != "private, max-age=604800" || response.Header().Get("Content-Security-Policy") != "sandbox" {
 				t.Fatalf("%s: thumbnail headers: %d %v", name, response.Code, response.Header())
 			}
 			config, err := webp.DecodeConfig(bytes.NewReader(response.Body.Bytes()))
@@ -666,6 +718,37 @@ func TestThumbnailsPreserveOriginals(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(filepath.Dir(images)); err != nil || len(entries) != 1 {
 		t.Fatalf("unexpected persisted thumbnails: %d %v", len(entries), err)
+	}
+}
+
+func TestDerivedImageCaching(t *testing.T) {
+	_, images, h := setup(t)
+	path := filepath.Join(images, "cached.png")
+	if err := os.WriteFile(path, pngImage(t), 0600); err != nil {
+		t.Fatal(err)
+	}
+	thumbnail := get(t, h, "/thumbs/cached.png")
+	etag := thumbnail.Header().Get("ETag")
+	if thumbnail.Code != http.StatusOK || etag == "" || thumbnail.Header().Get("Cache-Control") != "private, max-age=604800" {
+		t.Fatalf("thumbnail headers: %d %v", thumbnail.Code, thumbnail.Header())
+	}
+	r := httptest.NewRequest("GET", "/thumbs/cached.png", nil)
+	r.Header.Set("If-None-Match", etag)
+	revalidated := httptest.NewRecorder()
+	h.ServeHTTP(revalidated, r)
+	if revalidated.Code != http.StatusNotModified || revalidated.Body.Len() != 0 {
+		t.Fatalf("conditional thumbnail: %d %d", revalidated.Code, revalidated.Body.Len())
+	}
+	original := get(t, h, "/images/cached.png")
+	if original.Code != http.StatusOK || original.Header().Get("Cache-Control") != "private, max-age=604800" {
+		t.Fatalf("original headers: %d %v", original.Code, original.Header())
+	}
+	changed := time.Now().Add(time.Hour)
+	if err := os.Chtimes(path, changed, changed); err != nil {
+		t.Fatal(err)
+	}
+	if updated := get(t, h, "/thumbs/cached.png"); updated.Header().Get("ETag") == etag {
+		t.Fatal("stale thumbnail ETag")
 	}
 }
 
@@ -977,11 +1060,11 @@ func BenchmarkList(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	s.list(httptest.NewRecorder(), nil)
+	s.list(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/posts", nil))
 	b.ResetTimer()
 	for range b.N {
 		w := httptest.NewRecorder()
-		s.list(w, nil)
+		s.list(w, httptest.NewRequest("GET", "/api/posts", nil))
 		if w.Code != http.StatusOK {
 			b.Fatalf("list: %d", w.Code)
 		}

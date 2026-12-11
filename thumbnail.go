@@ -41,6 +41,15 @@ type thumbnailCacheStats struct {
 const mebibyte = 1 << 20
 const defaultThumbnailCacheLimit = 64 * mebibyte
 
+const (
+	// The longest side of a tile image; large enough for high-DPI screens
+	// without shipping the original.
+	thumbnailMaxDimension = 1024
+	thumbnailQuality      = 75
+	// thumbnailRevision must change whenever the settings above change.
+	thumbnailRevision = 1
+)
+
 func thumbnailCacheLimit() (int, error) {
 	const settingName = "SALADBOORU_THUMB_CACHE_MIB"
 	setting, configured := os.LookupEnv(settingName)
@@ -119,11 +128,7 @@ func (s *server) thumbnail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Thumbnail unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	w.Header().Set("Content-Type", "image/webp")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "sandbox")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Write(data)
+	serveDerived(w, r, "image/webp", data, derivedETag(thumbnailRevision, stat))
 }
 
 func (s *server) thumbnailBytes(ctx context.Context, name string, f *os.File, stat os.FileInfo) ([]byte, error) {
@@ -154,9 +159,9 @@ func (s *server) thumbnailBytes(ctx context.Context, name string, f *os.File, st
 	}
 	bounds := decoded.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
-	if longest := max(width, height); longest > 1024 {
-		width = max(1, width*1024/longest)
-		height = max(1, height*1024/longest)
+	if longest := max(width, height); longest > thumbnailMaxDimension {
+		width = max(1, width*thumbnailMaxDimension/longest)
+		height = max(1, height*thumbnailMaxDimension/longest)
 		scaled := image.NewRGBA(image.Rect(0, 0, width, height))
 		xdraw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), decoded, bounds, draw.Src, nil)
 		decoded = scaled
@@ -165,7 +170,7 @@ func (s *server) thumbnailBytes(ctx context.Context, name string, f *os.File, st
 		return nil, err
 	}
 	var out bytes.Buffer
-	if err := webp.Encode(&out, decoded, webp.Options{Quality: 75, Method: 2}); err != nil {
+	if err := webp.Encode(&out, decoded, webp.Options{Quality: thumbnailQuality, Method: 2}); err != nil {
 		return nil, err
 	}
 	s.thumbGenerated++
