@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"container/list"
 	"crypto/rand"
 	"crypto/sha256"
@@ -25,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +39,15 @@ import (
 var assets embed.FS
 
 const twitterImageOrigin = "https://pbs.twimg.com"
+
+const (
+	// Images change rarely but a direct drop can replace one in place, so
+	// browsers may reuse them for a week and then revalidate.
+	imageCacheControl = "private, max-age=604800"
+	// previewRevision must change whenever the preview encoder changes.
+	previewRevision = 1
+	previewQuality  = 85
+)
 
 var galleryCSP = strings.Join([]string{
 	"default-src 'self'",
@@ -289,7 +300,7 @@ func (s *server) health(w http.ResponseWriter, _ *http.Request) {
 	w.Write([]byte("ok\n"))
 }
 
-func (s *server) list(w http.ResponseWriter, _ *http.Request) {
+func (s *server) list(w http.ResponseWriter, r *http.Request) {
 	s.tagsMu.RLock()
 	if s.tagsFailed {
 		s.tagsMu.RUnlock()
@@ -351,11 +362,73 @@ func (s *server) list(w http.ResponseWriter, _ *http.Request) {
 		}
 		return items[i].Modified.After(items[j].Modified)
 	})
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(struct {
+	body, err := json.Marshal(struct {
 		Items []item `json:"items"`
 	}{items})
+	if err != nil {
+		http.Error(w, "Listing unavailable", http.StatusInternalServerError)
+		return
+	}
+	encoded := body
+	if acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		var compressed bytes.Buffer
+		zw := gzip.NewWriter(&compressed)
+		_, err = zw.Write(body)
+		if closeErr := zw.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			http.Error(w, "Listing unavailable", http.StatusInternalServerError)
+			return
+		}
+		encoded = compressed.Bytes()
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+	// The listing changes with every upload, tag edit and deletion, so the
+	// payload itself is the only reliable validator. Hashing the encoded bytes
+	// keeps the ETag distinct for each content coding.
+	etag := fmt.Sprintf(`"%x"`, sha256.Sum256(encoded))
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Vary", "Accept-Encoding")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(encoded)))
+	w.Write(encoded)
+}
+
+// acceptsGzip reports whether the Accept-Encoding header permits gzip.
+func acceptsGzip(header string) bool {
+	for _, coding := range strings.Split(header, ",") {
+		name, parameters, _ := strings.Cut(strings.TrimSpace(coding), ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		for _, parameter := range strings.Split(parameters, ";") {
+			key, value, _ := strings.Cut(strings.TrimSpace(parameter), "=")
+			if !strings.EqualFold(strings.TrimSpace(key), "q") {
+				continue
+			}
+			quality, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			return err == nil && quality > 0
+		}
+		return true
+	}
+	return false
+}
+
+// etagMatches applies the weak comparison that If-None-Match requires.
+func etagMatches(header, etag string) bool {
+	for _, candidate := range strings.Split(header, ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == etag {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *server) media(w http.ResponseWriter, r *http.Request) {
@@ -377,7 +450,7 @@ func (s *server) media(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
-	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Cache-Control", imageCacheControl)
 	http.ServeContent(w, r, stat.Name(), stat.ModTime(), f)
 }
 
@@ -393,6 +466,11 @@ func (s *server) preview(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	stat, err := f.Stat()
+	if err != nil {
+		http.Error(w, "Preview unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		http.Error(w, "Preview unavailable", http.StatusServiceUnavailable)
 		return
@@ -403,15 +481,33 @@ func (s *server) preview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out bytes.Buffer
-	if err := jpeg.Encode(&out, decoded, &jpeg.Options{Quality: 85}); err != nil {
+	if err := jpeg.Encode(&out, decoded, &jpeg.Options{Quality: previewQuality}); err != nil {
 		http.Error(w, "Preview unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	w.Header().Set("Content-Type", "image/jpeg")
+	serveDerived(w, r, "image/jpeg", out.Bytes(), derivedETag(previewRevision, stat))
+}
+
+// serveDerived writes an image that is re-encoded from a source image. The
+// ETag ties cached copies to the source and the encoder revision, so a
+// revalidation only transfers bytes when one of them changes.
+func serveDerived(w http.ResponseWriter, r *http.Request, contentType string, data []byte, etag string) {
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Write(out.Bytes())
+	w.Header().Set("Cache-Control", imageCacheControl)
+	w.Header().Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Write(data)
+}
+
+// derivedETag distinguishes encodings produced from the same source file.
+func derivedETag(revision int, stat os.FileInfo) string {
+	return fmt.Sprintf(`"%d-%x-%x"`, revision, stat.ModTime().UnixNano(), stat.Size())
 }
 
 func (s *server) index(w http.ResponseWriter, r *http.Request) {
